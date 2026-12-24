@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>audio-sentinel — real-time audio fingerprint monitor</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; background: #0b0c10; color: #c5c6c7; }
+  header { background: #1f2833; padding: 1rem 2rem; border-bottom: 1px solid #45a29e; }
+  header h1 { margin: 0; font-size: 1.25rem; letter-spacing: 0.05em; color: #45a29e; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 1rem; display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  @media (max-width: 768px){ .wrap { grid-template-columns: 1fr; } }
+  .card { background: #1f2833; border: 1px solid #3a3f4b; border-radius: 8px; padding: 1rem; }
+  .card h2 { margin-top: 0; font-size: 1rem; color: #66fcf1; border-bottom: 1px solid #3a3f4b; padding-bottom: 0.5rem; }
+  label { display: block; font-size: 0.85rem; margin: 0.5rem 0 0.25rem; color: #95a5a6; }
+  input[type=text], input[type=file] { width: 100%; background: #0b0c10; border: 1px solid #45a29e; border-radius: 4px; padding: 0.5rem; color: #c5c6c7; }
+  button { background: #45a29e; border: none; color: #0b0c10; padding: 0.5rem 1rem; border-radius: 4px; font-weight: 600; cursor: pointer; margin-top: 0.5rem; }
+  button:hover { background: #66fcf1; }
+  button.secondary { background: #3a3f4b; color: #c5c6c7; }
+  button.secondary:hover { background: #45a29e; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin-top: 0.5rem; }
+  th, td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid #3a3f4b; }
+  th { color: #66fcf1; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; }
+  .badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 999px; font-size: 0.75rem; background: #45a29e; color: #0b0c10; }
+  .empty { color: #95a5a6; font-style: italic; }
+  #status { margin-top: 0.5rem; font-size: 0.85rem; color: #45a29e; }
+  .row-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
+  @media (max-width: 768px){ .row-pair { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>&#9733; audio-sentinel</h1>
+  <div style="font-size:0.8rem;color:#95a5a6;margin-top:0.25rem">Real-time audio fingerprinting &amp; stream monitoring</div>
+</header>
+<div class="wrap">
+  <div class="card">
+    <h2>Register audio</h2>
+    <label>WAV file</label>
+    <input type="file" id="file" accept=".wav">
+    <button id="btnAdd">Register &amp; fingerprint</button>
+    <div id="addStatus" class="empty"></div>
+  </div>
+
+  <div class="card">
+    <h2>Live detect (send PCM)</h2>
+    <div class="row-pair">
+      <div><label>Sample rate</label><input type="text" id="sr" value="44100"></div>
+      <div><label>Source label</label><input type="text" id="src" value="web"></div>
+    </div>
+    <label>Samples (JSON array of floats)</label>
+    <textarea id="samples" rows="6" placeholder="e.g. [0.01, -0.02, ...]"></textarea>
+    <button id="btnDetect">Detect</button>
+    <div id="detectStatus" class="empty"></div>
+  </div>
+
+  <div class="card" style="grid-column: 1 / -1">
+    <h2>Live detections <span id="wsStatus" class="badge">disconnected</span></h2>
+    <div id="status"></div>
+    <table id="detTable">
+      <thead><tr><th>Time</th><th>Title</th><th>Artist</th><th>Score</th><th>Source</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Registered songs</h2>
+    <table id="songTable"><thead><tr><th>ID</th><th>Title</th><th>Artist</th></tr></thead><tbody></tbody></table>
+    <button class="secondary" id="btnRefreshSongs">Refresh</button>
+  </div>
+
+  <div class="card">
+    <h2>Watchlist</h2>
+    <table id="watchTable"><thead><tr><th>ID</th><th>Title</th><th>Artist</th><th>Fingerprints</th><th>State</th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <div class="card">
+    <h2>Stats</h2>
+    <pre id="stats" class="mono">loading…</pre>
+    <button class="secondary" id="btnRefreshStats">Refresh</button>
+  </div>
+</div>
+<script>
+  const base = window.location.origin;
+  const wsStatus = document.getElementById('wsStatus');
+  let ws;
+
+  function connectWS() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    ws.onopen = () => { wsStatus.textContent = 'connected'; wsStatus.style.background = '#66fcf1'; loadStats(); loadSongs(); loadWatch(); loadDetections(); };
+    ws.onclose = () => { wsStatus.textContent = 'disconnected'; wsStatus.style.background = '#45a29e'; setTimeout(connectWS, 1500); };
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'detection') prependDetection(msg.data);
+    };
+  }
+  connectWS();
+
+  async function api(path, opts = {}) {
+    const res = await fetch(`${base}/api${path}`, opts);
+    return res.json();
+  }
+
+  function esc(t){ return String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+  function prependDetection(d) {
+    const tbody = document.querySelector('#detTable tbody');
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td class="mono">${esc(d.DetectedAt)}</td><td>${esc(d.Title)}</td><td>${esc(d.Artist)}</td><td>${Number(d.Score).toFixed(1)}</td><td>${esc(d.Source)}</td>`;
+    tbody.prepend(tr);
+    const status = document.getElementById('status');
+    status.textContent = `New match: ${esc(d.Title)} by ${esc(d.Artist)} (score ${Number(d.Score).toFixed(1)})`;
+  }
+
+  async function loadDetections() {
+    const data = await api('/detections?limit=50');
+    const tbody = document.querySelector('#detTable tbody');
+    tbody.innerHTML = '';
+    if (!data || data.length === 0) { tbody.innerHTML = '<tr><td colspan="5" class="empty">no detections yet</td></tr>'; return; }
+    for (const d of data) prependDetection(d);
+  }
+
+  async function loadSongs() {
+    const data = await api('/songs');
+    const tbody = document.querySelector('#songTable tbody');
+    tbody.innerHTML = '';
+    if (!data || data.length === 0) { tbody.innerHTML = '<tr><td colspan="3" class="empty">no songs registered</td></tr>'; return; }
+    for (const s of data) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td class="mono">${esc(s.ID)}</td><td>${esc(s.Title)}</td><td>${esc(s.Artist)}</td>`;
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function loadWatch() {
+    const data = await api('/watch');
+    const tbody = document.querySelector('#watchTable tbody');
+    tbody.innerHTML = '';
+    if (!data || data.length === 0) { tbody.innerHTML = '<tr><td colspan="5" class="empty">watchlist empty</td></tr>'; return; }
+    for (const w of data) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td class="mono">${esc(w.ID)}</td><td>${esc(w.Title)}</td><td>${esc(w.Artist)}</td><td class="mono">${w.Fingerprint ? Object.keys(w.Fingerprint).length : 0}</td><td><span class="badge">${w.Active ? 'active' : 'inactive'}</span></td>`;
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function loadStats() {
+    const data = await api('/stats');
+    document.getElementById('stats').textContent = JSON.stringify(data, null, 2);
+  }
+
+  document.getElementById('btnRefreshSongs').onclick = loadSongs;
+  document.getElementById('btnRefreshStats').onclick = loadStats;
+
+  document.getElementById('btnAdd').onclick = async () => {
+    const file = document.getElementById('file').files[0];
+    if (!file) return alert('Choose a WAV file');
+    const ab = await file.arrayBuffer();
+    const f32 = new Float32Array(ab);
+    const samples = Array.from(f32);
+    const body = JSON.stringify({ samples, sample_rate: 44100, source: 'file:' + file.name });
+    const res = await fetch(`${base}/api/detect`, { method: 'POST', body });
+    const json = await res.json();
+    const el = document.getElementById('addStatus');
+    if (json.count && json.count > 0) {
+      el.style.color = '#66fcf1';
+      el.textContent = `Registered & matched: ${json.matches.map(m=>`${m.SongTitle} by ${m.SongArtist} (${m.Score.toFixed(1)})`).join(', ')}`;
+    } else {
+      el.style.color = '#ff6b6b';
+      el.textContent = 'Fingerprinted but no match found in store.';
+    }
+    loadSongs(); loadStats();
+  };
+
+  document.getElementById('btnDetect').onclick = async () => {
+    const samples = JSON.parse(document.getElementById('samples').value || '[]');
+    const sr = parseInt(document.getElementById('sr').value || '44100', 10);
+    const src = document.getElementById('src').value || 'web';
+    const json = await api('/detect', { method: 'POST', body: JSON.stringify({ samples, sample_rate: sr, source: src }) });
+    const el = document.getElementById('detectStatus');
+    el.textContent = `Found ${json.count} match(es). Top: ${json.matches[0] ? json.matches[0].SongTitle : 'none'}`;
+    loadDetections();
+  };
+
+  loadDetections();
+</script>
+</body>
+</html>

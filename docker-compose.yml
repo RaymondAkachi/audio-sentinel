@@ -1,0 +1,13 @@
+services:
+  audio-sentinel:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - sentinel-data:/data
+    environment:
+      - AUDIO_SENTINEL_DB=/data/db.sqlite3
+    restart: unless-stopped
+
+volumes:
+  sentinel-data:
