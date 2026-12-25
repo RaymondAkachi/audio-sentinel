@@ -37,6 +37,10 @@ func main() {
 		cmdFind(db, os.Args[2:])
 	case "watch":
 		cmdWatch(db, os.Args[2:])
+	case "watch-add":
+		cmdWatchAdd(db, os.Args[2:])
+	case "watch-rm":
+		cmdWatchRemove(db, os.Args[2:])
 	case "stats":
 		cmdStats(db)
 	case "erase":
@@ -57,6 +61,8 @@ func printUsage() {
 	fmt.Println("  add <path>                  Fingerprint and register an audio file")
 	fmt.Println("  find <path>                 Fingerprint a file and match against store")
 	fmt.Println("  watch                       List active watchlist entries")
+	fmt.Println("  watch-add <title> <artist> <path>   Add a watchlist entry from a WAV file")
+	fmt.Println("  watch-rm <id>               Remove a watchlist entry by id")
 	fmt.Println("  stats                       Show store statistics")
 	fmt.Println("  erase [db|all]              Clear store (db only by default)")
 }

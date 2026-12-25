@@ -2,13 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 
 	"audio-sentinel/internal/fingerprint"
 	"audio-sentinel/internal/store"
+	"audio-sentinel/internal/watcher"
 
 	"github.com/gorilla/websocket"
 )
@@ -21,8 +24,9 @@ var upgrader = websocket.Upgrader{
 
 // Server is the HTTP + WebSocket API server.
 type Server struct {
-	db   store.Store
-	addr string
+	db     store.Store
+	addr   string
+	watcher *watcher.Watcher
 
 	mu      sync.Mutex
 	clients map[*client]bool
@@ -42,17 +46,22 @@ type detectionEvent struct {
 }
 
 type detectionPayload struct {
-	ID        uint64  `json:"id"`
-	SongID    uint32  `json:"song_id"`
-	Title     string  `json:"title"`
-	Artist    string  `json:"artist"`
-	Score     float64 `json:"score"`
-	Source    string  `json:"source"`
-	DetectedAt string `json:"detected_at"`
+	ID         uint64  `json:"id"`
+	SongID     uint32  `json:"song_id"`
+	Title      string  `json:"title"`
+	Artist     string  `json:"artist"`
+	Score      float64 `json:"score"`
+	Source     string  `json:"source"`
+	DetectedAt string  `json:"detected_at"`
+}
+
+type streamRequest struct {
+	URL  string `json:"url"`
+	Name string `json:"name"`
 }
 
 func newServer(db store.Store, addr string) *Server {
-	return &Server{
+	s := &Server{
 		db:         db,
 		addr:       addr,
 		clients:    make(map[*client]bool),
@@ -60,24 +69,56 @@ func newServer(db store.Store, addr string) *Server {
 		unregister: make(chan *client),
 		broadcast:  make(chan detectionEvent, 256),
 	}
+	s.watcher = watcher.New(watcher.Config{
+		SampleRate: 44100,
+		Channels:   1,
+		WindowSec:  3.0,
+		HopSec:     1.5,
+		Threshold:  2.0,
+	}, db, s.onDetection)
+	return s
+}
+
+func (s *Server) onDetection(entry fingerprint.WatchEntry, score float64, source string) {
+	id, err := s.db.RecordDetection(entry.ID, entry.Title, entry.Artist, score, source)
+	if err != nil {
+		slog.Error("record detection failed", "error", err)
+		return
+	}
+	s.notify(detectionEvent{
+		Type: "detection",
+		Data: detectionPayload{
+			ID:         id,
+			SongID:     entry.ID,
+			Title:      entry.Title,
+			Artist:     entry.Artist,
+			Score:      score,
+			Source:     source,
+			DetectedAt: "now",
+		},
+	})
 }
 
 func (s *Server) start() {
-	go s.runHub()
+	mux := http.NewServeMux()
 
-	http.HandleFunc("/api/stats", s.handleStats)
-	http.HandleFunc("/api/songs", s.handleSongs)
-	http.HandleFunc("/api/watch", s.handleWatch)
-	http.HandleFunc("/api/detections", s.handleDetections)
-	http.HandleFunc("/api/detect", s.handleDetect)
-	http.HandleFunc("/ws", s.handleWS)
-
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/stats", s.handleStats)
+	mux.HandleFunc("/api/songs", s.handleSongs)
+	mux.HandleFunc("/api/watch", s.handleWatch)
+	mux.HandleFunc("/api/watch/", s.handleWatch)
+	mux.HandleFunc("/api/detections", s.handleDetections)
+	mux.HandleFunc("/api/streams", s.handleStreams)
+	mux.HandleFunc("/api/streams/", s.handleStreams)
+	mux.HandleFunc("/api/detect", s.handleDetect)
+	mux.HandleFunc("/ws", s.handleWS)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "web/index.html")
 	})
 
+	go s.runHub()
+
 	slog.Info("audio-sentinel listening", "addr", s.addr)
-	if err := http.ListenAndServe(s.addr, nil); err != nil {
+	if err := http.ListenAndServe(s.addr, mux); err != nil {
 		slog.Error("server error", "error", err)
 	}
 }
@@ -133,7 +174,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 	}()
 
-	// pump outgoing messages
 	go func() {
 		for ev := range c.send {
 			if err := conn.WriteJSON(ev); err != nil {
@@ -142,7 +182,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// read loop (keep connection alive; ignore inbound)
 	for {
 		if _, _, err := conn.NextReader(); err != nil {
 			return
@@ -177,16 +216,79 @@ func (s *Server) handleSongs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
+	switch r.Method {
+	case http.MethodGet:
+		entries, err := s.db.ListWatchEntries()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, entries)
+		return
+	case http.MethodPost:
+		var req struct {
+			Title      string   `json:"title"`
+			Artist     string   `json:"artist"`
+			Samples    []float64 `json:"samples"`
+			SampleRate int      `json:"sample_rate"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.Title == "" {
+			http.Error(w, "title required", http.StatusBadRequest)
+			return
+		}
+		if len(req.Samples) == 0 {
+			http.Error(w, "samples required", http.StatusBadRequest)
+			return
+		}
+		rate := req.SampleRate
+		if rate == 0 {
+			rate = 44100
+		}
+
+		spectro, err := fingerprint.Spectrogram(req.Samples, rate)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		peaks := fingerprint.ExtractPeaks(spectro, float64(len(req.Samples))/float64(rate), rate)
+		fp := fingerprint.Fingerprint(peaks, 0)
+
+		fpMap := make(map[uint32]uint32, len(fp))
+		for addr, c := range fp {
+			fpMap[addr] = c.AnchorTimeMs
+		}
+
+		id, err := s.db.AddWatchEntry(req.Title, req.Artist, fpMap)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]interface{}{"id": id, "title": req.Title, "artist": req.Artist, "fingerprints": len(fpMap)})
+		return
+	case http.MethodDelete:
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) != 3 || parts[0] != "api" || parts[1] != "watch" {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+		var id uint32
+		if _, err := fmt.Sscanf(parts[2], "%d", &id); err != nil {
+			http.Error(w, "invalid watch id", http.StatusBadRequest)
+			return
+		}
+		if err := s.db.RemoveWatchEntry(id); err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
 	}
-	entries, err := s.db.ListWatchEntries()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, entries)
 }
 
 func (s *Server) handleDetections(w http.ResponseWriter, r *http.Request) {
@@ -218,6 +320,51 @@ func (s *Server) handleDetections(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, payload)
+}
+
+func (s *Server) handleStreams(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		streams := s.watcher.List()
+		writeJSON(w, streams)
+		return
+	case http.MethodPost:
+		var req streamRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.URL == "" {
+			http.Error(w, "url required", http.StatusBadRequest)
+			return
+		}
+		name := req.Name
+		if name == "" {
+			name = req.URL
+		}
+		id := s.watcher.AddStream(req.URL, name)
+		writeJSON(w, map[string]interface{}{"id": id, "url": req.URL, "name": name})
+		return
+	case http.MethodDelete:
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) != 3 || parts[0] != "api" || parts[1] != "streams" {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+		id, err := strconv.ParseUint(parts[2], 10, 32)
+		if err != nil {
+			http.Error(w, "invalid stream id", http.StatusBadRequest)
+			return
+		}
+		if err := s.watcher.RemoveStream(uint32(id)); err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 type detectRequest struct {

@@ -133,6 +133,59 @@ func cmdWatch(db store.Store, args []string) {
 	}
 }
 
+func cmdWatchAdd(db store.Store, args []string) {
+	if len(args) < 3 {
+		fmt.Println("Usage: audio-sentinel watch-add <title> <artist> <path_to_audio_file>")
+		os.Exit(1)
+	}
+	title := args[0]
+	artist := args[1]
+	path := args[2]
+
+	info, err := stream.ReadWAV(path)
+	if err != nil {
+		slog.Error("failed to read wav", "path", path, "error", err)
+		os.Exit(1)
+	}
+
+	spectro, err := fingerprint.Spectrogram(info.Samples, info.SampleRate)
+	if err != nil {
+		slog.Error("failed to build spectrogram", "error", err)
+		os.Exit(1)
+	}
+	peaks := fingerprint.ExtractPeaks(spectro, info.Duration, info.SampleRate)
+	fp := fingerprint.Fingerprint(peaks, 0)
+
+	fpMap := make(map[uint32]uint32, len(fp))
+	for addr, c := range fp {
+		fpMap[addr] = c.AnchorTimeMs
+	}
+
+	id, err := db.AddWatchEntry(title, artist, fpMap)
+	if err != nil {
+		slog.Error("failed to add watchlist entry", "error", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Added watchlist entry id=%d '%s' by %s (%d fingerprints)\n", id, title, artist, len(fpMap))
+}
+
+func cmdWatchRemove(db store.Store, args []string) {
+	if len(args) < 1 {
+		fmt.Println("Usage: audio-sentinel watch-rm <id>")
+		os.Exit(1)
+	}
+	var id uint32
+	if _, err := fmt.Sscanf(args[0], "%d", &id); err != nil {
+		slog.Error("invalid id", "id", args[0], "error", err)
+		os.Exit(1)
+	}
+	if err := db.RemoveWatchEntry(id); err != nil {
+		slog.Error("failed to remove watchlist entry", "id", id, "error", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Removed watchlist entry id=%d\n", id)
+}
+
 func cmdStats(db store.Store) {
 	stats, err := db.Stats()
 	if err != nil {
