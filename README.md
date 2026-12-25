@@ -9,9 +9,10 @@ Real-time audio fingerprinting and stream monitoring — a Shazam-inspired Go se
 - **Audio fingerprinting** — FFT → spectrogram → peak extraction → time-invariant hash addresses (anchor freq + target freq + delta time)
 - **Register audio** — fingerprint WAV files and store them in SQLite with metadata
 - **Match audio** — fingerprint a clip and find the best matching registered song, scored by relative-timing consistency
-- **HTTP REST API** — `/api/songs`, `/api/watch`, `/api/detections`, `/api/stats`, `POST /api/detect`
+- **HTTP REST API** — `/api/songs`, `/api/watch`, `/api/detections`, `/api/stats`, `/api/streams`, `POST /api/detect`, `POST /api/watch`, `DELETE /api/watch/{id}`, `DELETE /api/streams/{id}`
 - **WebSocket push** — `/ws` broadcasts live detection events to connected dashboard clients
-- **Web dashboard** — vanilla-JS UI at `/` showing live detections, registered songs, watchlist, and stats
+- **Stream watcher** — per-source goroutines: ffmpeg ingest → sliding-window fingerprint → watchlist match → detection + WS broadcast
+- **Web dashboard** — vanilla-JS UI at `/` showing live detections, registered songs, watchlist, streams, and stats
 - **Docker-ready** — multi-stage build, `docker-compose` with named volume for persistence
 
 ## Quick Start
@@ -55,6 +56,8 @@ Data persists in the `sentinel-data` Docker volume.
 | `find <path>` | Fingerprint a file and match against registered songs |
 | `serve [-addr <host:port>]` | Start HTTP + WebSocket server (default `:8080`) |
 | `watch` | List watchlist entries |
+| `watch-add <title> <artist> <path>` | Add a watchlist entry from a WAV file |
+| `watch-rm <id>` | Remove a watchlist entry by id |
 | `stats` | Show store statistics (songs, fingerprints, detections) |
 | `erase [db\|all]` | Clear the store (placeholder) |
 
@@ -76,6 +79,27 @@ List registered songs.
 
 ### `GET /api/watch`
 List watchlist entries.
+
+### `POST /api/watch`
+Add a watchlist entry from PCM samples.
+```json
+{"title":"song","artist":"artist","samples":[0.01,-0.02,...],"sample_rate":44100}
+```
+
+### `DELETE /api/watch/{id}`
+Remove a watchlist entry by id.
+
+### `GET /api/streams`
+List watched streams.
+
+### `POST /api/streams`
+Add a stream to watch.
+```json
+{"url":"http://example.com/stream","name":"my-stream"}
+```
+
+### `DELETE /api/streams/{id}`
+Stop watching a stream by id.
 
 ### `GET /api/detections?limit=50`
 Recent detection history, newest first.
@@ -106,9 +130,11 @@ Receives JSON detection events in real time:
 ```
 audio-sentinel/
 ├── cmd/sentinel/            # CLI entrypoint + HTTP/WebSocket server
-├── internal/fingerprint/    # FFT, spectrogram, peaks, FindMatches
+├── internal/fingerprint/    # FFT, spectrogram, peaks, FindMatches, MatchWatchlist
 ├── internal/store/          # Store interface + SQLite implementation
 ├── internal/stream/         # WAV file reader → mono float64 PCM
+├── internal/ingest/         # FFmpeg PCM ingestor for stream monitoring
+├── internal/watcher/        # Per-stream watcher: ingest → fingerprint → match → detect
 ├── web/index.html           # Dashboard (REST + WebSocket)
 ├── Dockerfile               # Multi-stage build
 ├── docker-compose.yml       # Docker Compose with named volume
@@ -127,6 +153,7 @@ audio-sentinel/
 ```bash
 go build ./...
 go vet ./...
+go test ./...
 ```
 
 Manual smoke test:
